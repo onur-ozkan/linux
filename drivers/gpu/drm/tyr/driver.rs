@@ -78,8 +78,8 @@ pub(crate) struct TyrDrmRegistrationData<'drm> {
 
     /// MMU shared by the firmware and its buffer objects.
     #[pin]
-    #[uses('iomem: invariant)]
-    mmu: Mmu<'iomem>,
+    #[uses('hw: invariant)]
+    mmu: Mmu<'hw>,
 
     #[pin]
     clks: Mutex<Clocks>,
@@ -87,8 +87,8 @@ pub(crate) struct TyrDrmRegistrationData<'drm> {
     #[pin]
     regulators: Mutex<Regulators>,
 
-    /// GPU MMIO register mapping.
-    pub(crate) iomem: Arc<IoMem<'drm>>,
+    /// Shared gate that coordinates hardware access with GPU reset.
+    hw: Arc<reset::HwGate<'drm>>,
 
     /// GPU information read from hardware during probe.
     pub(crate) gpu_info: GpuInfo,
@@ -122,12 +122,18 @@ impl platform::Driver for TyrPlatformDriver {
 
             let request = pdev.io_request_by_index(0).ok_or(ENODEV)?;
 
-            let iomem = Arc::new(request.iomap_sized::<SZ_2M>()?, GFP_KERNEL)?;
+            let hw = Arc::pin_init(
+                reset::HwGate::new(request.iomap_sized::<SZ_2M>()?),
+                GFP_KERNEL,
+            )?;
 
-            reset::run_reset(pdev.as_ref(), &iomem)?;
-
-            let gpu_info = GpuInfo::new(&iomem);
-            gpu_info.log(pdev.as_ref());
+            let gpu_info = {
+                let hw_guard = hw.access();
+                reset::run_reset(pdev.as_ref(), hw_guard.iomem())?;
+                let gpu_info = GpuInfo::new(hw_guard.iomem());
+                gpu_info.log(pdev.as_ref());
+                gpu_info
+            };
 
             let pa_bits = MMU_FEATURES::from_raw(gpu_info.mmu_features)
                 .pa_bits()
@@ -147,15 +153,15 @@ impl platform::Driver for TyrPlatformDriver {
                     pdev.as_ref(),
                     unreg_dev,
                     try_pin_init!(TyrDrmRegistrationData {
-                        iomem,
+                        hw,
                         gpu_info,
-                        mmu <- Mmu::new(pdev.as_ref(), iomem, gpu_info),
-                        fw <- Firmware::new(pdev.as_ref(), iomem, &ddev, mmu.get_ref(), gpu_info),
+                        mmu <- Mmu::new(pdev.as_ref(), hw, gpu_info),
+                        fw <- Firmware::new(pdev.as_ref(), hw, &ddev, mmu.get_ref(), gpu_info),
                         _: { fw.boot()?; },
                         pdev,
                         // SAFETY: The registration is owned by platform driver data,
                         // so reset work is drained before borrowed data expires.
-                        reset <- reset::ResetHandle::new(pdev, iomem.as_arc_borrow()),
+                        reset <- reset::ResetHandle::new(pdev, hw.clone()),
                         clks <- new_mutex!(Clocks {
                             _core: core_clk,
                             _stacks: stacks_clk,

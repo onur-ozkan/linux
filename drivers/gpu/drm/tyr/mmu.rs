@@ -27,7 +27,6 @@ use kernel::{
 };
 
 use crate::{
-    driver::IoMem,
     gpu::GpuInfo,
     mmu::address_space::{
         AddressSpaceManager,
@@ -37,6 +36,7 @@ use crate::{
         gpu_control::AS_PRESENT,
         MAX_AS, //
     },
+    reset::HwGate,
     slot::SlotManager, //
 };
 
@@ -56,7 +56,7 @@ impl<'res> Mmu<'res> {
     /// Create an MMU component for this device.
     pub(crate) fn new(
         dev: &'res Device<Bound>,
-        iomem: &'res IoMem<'res>,
+        hw: &'res HwGate<'res>,
         gpu_info: &GpuInfo,
     ) -> impl PinInit<Self, Error> + 'res {
         let present = AS_PRESENT::from_raw(gpu_info.as_present).present().get();
@@ -64,7 +64,7 @@ impl<'res> Mmu<'res> {
             as_manager <- {
                 let slot_count = present.count_ones().try_into()?;
 
-                let address_space_manager = AddressSpaceManager::new(dev, iomem, present)?;
+                let address_space_manager = AddressSpaceManager::new(dev, hw, present)?;
                 let as_slot_manager =
                     SlotManager::new(address_space_manager, slot_count).inspect_err(|e| {
                         dev_err!(

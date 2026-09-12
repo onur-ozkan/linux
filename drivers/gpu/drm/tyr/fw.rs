@@ -37,10 +37,7 @@ use kernel::{
 };
 
 use crate::{
-    driver::{
-        IoMem,
-        TyrDrmDevice, //
-    },
+    driver::TyrDrmDevice,
     fw::parser::{
         FwParser,
         ParsedSection, //
@@ -66,6 +63,7 @@ use crate::{
             JOB_IRQ_RAWSTAT, //
         }, //
     },
+    reset::HwGate,
     vm::Vm, //
 };
 
@@ -150,8 +148,8 @@ pub(crate) struct Firmware<'mmu>
 where
     exists<'res>: 'mmu,
 {
-    /// Iomem need to access registers.
-    iomem: &'mmu IoMem<'mmu>,
+    /// Shared gate that coordinates hardware access with GPU reset.
+    hw: &'mmu HwGate<'mmu>,
 
     /// List of firmware sections.
     #[uses('res: invariant)]
@@ -223,13 +221,13 @@ impl<'mmu> Firmware<'mmu> {
     /// Load firmware and map sections into MCU VM.
     pub(crate) fn new<'a, 'res>(
         dev: &'res Device<Bound>,
-        iomem: &'mmu IoMem<'mmu>,
+        hw: &'mmu HwGate<'mmu>,
         ddev: &'a TyrDrmDevice,
         mmu: &'mmu Mmu<'res>,
         gpu_info: &'a GpuInfo,
     ) -> impl PinInit<Self, Error> + use<'a, 'mmu, 'res> {
         try_pin_init!(Self {
-            iomem,
+            hw,
             vm <- Vm::new(dev, ddev, mmu, gpu_info),
             sections: {
                 let vm = vm.get_ref();
@@ -273,7 +271,8 @@ impl<'mmu> Firmware<'mmu> {
     }
 
     pub(crate) fn boot(&self) -> Result {
-        let io = self.iomem;
+        let hw_guard = self.hw.access();
+        let io = hw_guard.iomem();
 
         // Discard any stale global interrupt.
         io.write_reg(JOB_IRQ_CLEAR::zeroed().with_glb(true));
@@ -303,7 +302,8 @@ impl<'mmu> Firmware<'mmu> {
     }
 
     fn stop(&self) -> Result {
-        let io = self.iomem;
+        let hw_guard = self.hw.access();
+        let io = hw_guard.iomem();
         io.write_reg(MCU_CONTROL::zeroed().with_req(McuControlMode::Disable));
 
         if let Err(e) = poll::read_poll_timeout(
